@@ -7,6 +7,7 @@ from pyrogram import Client, filters, idle
 from pyrogram.enums import ParseMode
 from upload_announcements import register as register_upload_announcements, initialize as initialize_upload_announcements
 from season_indexer import register as register_file_indexer, initialize as initialize_file_indexer, deletion_worker, ENABLED as FILE_INDEX_MODE
+import news_v2
 from official_discovery import discover
 from official_newsroom import discover_jiostar
 from official_article_dates import verify_jiostar_article
@@ -265,6 +266,7 @@ async def loop():
             await scan_official()
             await scan_newsroom()
             await recheck_existing()
+            await news_v2.scan(app, sql, TARGET)
         except Exception:
             log.exception("Scan failed")
         await asyncio.sleep(INTERVAL * 60)
@@ -455,6 +457,8 @@ async def main():
         await initialize_upload_announcements(sql)
     if FILE_INDEX_MODE:
         await initialize_file_indexer(sql)
+    if news_v2.enabled() and not DATABASE_UPLOAD_MODE and not FILE_INDEX_MODE:
+        await news_v2.initialize(sql)
     await app.start()
     log.info("Target diagnostics: %s", await destination_diagnostics())
     task = asyncio.create_task(loop())
