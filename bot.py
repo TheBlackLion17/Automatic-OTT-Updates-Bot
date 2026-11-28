@@ -132,7 +132,7 @@ async def scan_official():
             added += 1
             # Automatic publication is restricted to newly discovered structured
             # releases whose official page was independently verified.
-            if AUTO_PUBLISH and VERIFY_OFFICIAL_PAGE and ident:
+            if not news_v2.enabled() and AUTO_PUBLISH and VERIFY_OFFICIAL_PAGE and ident:
                 rows = await sql("SELECT * FROM releases WHERE id=%s AND status='pending'", (ident,), True)
                 if rows and not publication_issues(rows[0]):
                     await sql("UPDATE releases SET status='sending' WHERE id=%s AND status='pending'", (ident,))
@@ -175,7 +175,7 @@ async def scan_newsroom():
             if not ident:
                 continue
             count += 1
-            if release_day:
+            if release_day and not news_v2.enabled():
                 rows = await sql("SELECT * FROM releases WHERE id=%s AND status='pending'", (ident,), True)
                 if rows and not publication_issues(rows[0]):
                     await sql("UPDATE releases SET status='sending' WHERE id=%s AND status='pending'", (ident,))
@@ -207,7 +207,7 @@ async def publish_claimed(r):
 async def recheck_existing():
     return await recheck_pending(
         sql, publish_claimed,
-        RECHECK_PENDING and AUTO_PUBLISH and AUTO_PUBLISH_JIOSTAR and VERIFY_OFFICIAL_PAGE
+        not news_v2.enabled() and RECHECK_PENDING and AUTO_PUBLISH and AUTO_PUBLISH_JIOSTAR and VERIFY_OFFICIAL_PAGE
     )
 
 async def destination_diagnostics():
