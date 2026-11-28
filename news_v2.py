@@ -24,20 +24,44 @@ async def initialize(sql):
         status VARCHAR(16) NOT NULL, message_id BIGINT NULL,
         PRIMARY KEY(item_key,lang)) CHARACTER SET utf8mb4""")
 
-async def translate(session, text, lang):
-    if lang == "en":
-        return text
-    # Unofficial public web translation endpoint; no SLA or API key.
-    endpoint = "https://translate.googleapis.com/translate_a/single"
-    params = {"client": "gtx", "sl": "auto", "tl": lang, "dt": "t", "q": text}
-    async with session.get(endpoint, params=params, allow_redirects=False,
-                           timeout=aiohttp.ClientTimeout(total=20)) as response:
+    await sql("""CREATE TABLE IF NOT EXISTS news_translation_cache (
+        cache_key CHAR(64) PRIMARY KEY, translated TEXT NOT NULL
+        ) CHARACTER SET utf8mb4""")
+    await sql("""CREATE TABLE IF NOT EXISTS news_translation_usage (
+        month_key CHAR(7) PRIMARY KEY, reserved_chars BIGINT UNSIGNED NOT NULL DEFAULT 0
+        ) CHARACTER SET utf8mb4""")
+
+async def translate(session, text, lang, sql):
+    cache_key = hashlib.sha256(("azure-v1:"+lang+":"+text).encode()).hexdigest()
+    cached = await sql("SELECT translated FROM news_translation_cache WHERE cache_key=%s", (cache_key,), True)
+    if cached:
+        return cached[0]["translated"] if isinstance(cached[0], dict) else cached[0][0]
+    key = os.getenv("AZURE_TRANSLATOR_KEY", "").strip()
+    region = os.getenv("AZURE_TRANSLATOR_REGION", "").strip()
+    if not key:
+        raise RuntimeError("Azure Translator key missing")
+    limit = min(1800000, max(0, int(os.getenv("AZURE_TRANSLATOR_MONTHLY_LIMIT", "1800000"))))
+    # Conservative UTF-16 count; reserve before network call, never refund uncertain requests.
+    cost = len(text.encode("utf-16-le")) // 2
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    await sql("INSERT IGNORE INTO news_translation_usage(month_key,reserved_chars) VALUES(%s,0)", (month,))
+    reserved = await sql("UPDATE news_translation_usage SET reserved_chars=reserved_chars+%s WHERE month_key=%s AND reserved_chars+%s<=%s", (cost,month,cost,limit), affected=True)
+    if not reserved:
+        raise RuntimeError("Monthly translation budget exhausted")
+    headers = {"Ocp-Apim-Subscription-Key": key}
+    if region:
+        headers["Ocp-Apim-Subscription-Region"] = region
+    async with session.post("https://api.cognitive.microsofttranslator.com/translate",
+                            params={"api-version":"3.0","to":lang},
+                            headers=headers, json=[{"Text":text}], allow_redirects=False,
+                            timeout=aiohttp.ClientTimeout(total=20)) as response:
         if response.status != 200:
-            raise RuntimeError("Translation unavailable: " + str(response.status))
-        data = await response.json(content_type=None)
-    translated = "".join(part[0] for part in data[0] if part and isinstance(part[0], str))
+            raise RuntimeError("Azure translation HTTP "+str(response.status))
+        data = await response.json()
+    translated = data[0]["translations"][0]["text"]
     if not translated.strip():
         raise ValueError("Empty translation")
+    await sql("INSERT IGNORE INTO news_translation_cache(cache_key,translated) VALUES(%s,%s)", (cache_key,translated))
     return translated
 
 async def deliver(app, sql, session, target, key, text, link):
@@ -46,9 +70,9 @@ async def deliver(app, sql, session, target, key, text, link):
         if existing:
             continue
         try:
-            translated = await translate(session, text, lang)
+            translated = await translate(session, text, lang, sql)
         except Exception as exc:
-            log.warning("Translation unavailable for %s: %s", lang, type(exc).__name__)
+            log.warning("Translation unavailable for %s: %s", lang, str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)
             continue
         claimed = await sql("INSERT IGNORE INTO news_v2_delivery(item_key,lang,status) VALUES(%s,%s,'sending')", (key, lang), affected=True)
         if not claimed:
