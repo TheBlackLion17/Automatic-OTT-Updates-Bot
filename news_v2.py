@@ -1,7 +1,8 @@
 """Opt-in English release announcements and official trailers."""
 import os, hashlib, logging, re
 from urllib.parse import urlsplit
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import aiohttp, feedparser
 from pyrogram.enums import ParseMode
 
@@ -24,20 +25,51 @@ async def initialize(sql):
         status VARCHAR(16) NOT NULL, message_id BIGINT NULL,
         PRIMARY KEY(item_key,lang)) CHARACTER SET utf8mb4""")
 
-async def deliver(app, sql, session, target, key, text, link):
-    for lang in LANGS:
-        existing = await sql("SELECT status FROM news_v2_delivery WHERE item_key=%s AND lang=%s", (key, lang), True)
-        if existing:
-            continue
-        claimed = await sql("INSERT IGNORE INTO news_v2_delivery(item_key,lang,status) VALUES(%s,%s,'sending')", (key, lang), affected=True)
-        if not claimed:
-            continue
-        try:
-            msg = await app.send_message(target, text[:3500] + "\n\n" + link,
-                                         parse_mode=ParseMode.DISABLED, disable_web_page_preview=False)
-            await sql("UPDATE news_v2_delivery SET status='published',message_id=%s WHERE item_key=%s AND lang=%s", (msg.id,key,lang))
-        except Exception:
-            log.exception("Uncertain news delivery; retained sending state")
+    await sql("""CREATE TABLE IF NOT EXISTS news_post_queue (
+        item_key CHAR(64) PRIMARY KEY, body TEXT NOT NULL, link TEXT NOT NULL,
+        published_utc DATETIME NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'queued',
+        INDEX queue_order(status,published_utc)) ENGINE=InnoDB CHARACTER SET utf8mb4""")
+    await sql("""CREATE TABLE IF NOT EXISTS news_post_slots (
+        slot_key CHAR(13) PRIMARY KEY, item_key CHAR(64) NOT NULL UNIQUE,
+        status VARCHAR(16) NOT NULL, message_id BIGINT NULL
+        ) ENGINE=InnoDB CHARACTER SET utf8mb4""")
+
+async def enqueue(sql, key, text, link, published):
+    await sql("""INSERT IGNORE INTO news_post_queue(item_key,body,link,published_utc)
+        SELECT %s,%s,%s,%s WHERE NOT EXISTS
+        (SELECT 1 FROM news_v2_delivery WHERE item_key=%s AND lang='en')""",
+        (key,text,link,published,key))
+
+async def dispatch(app, sql, target):
+    now = datetime.now(timezone.utc)
+    local = now.astimezone(ZoneInfo("Asia/Kolkata"))
+    slot = local.strftime("%Y-%m-%d-") + str(local.hour // 2).zfill(2)
+    cutoff = (now-timedelta(hours=24)).replace(tzinfo=None)
+    await sql("UPDATE news_post_queue SET status='expired' WHERE status='queued' AND published_utc<%s",(cutoff,))
+    rows = await sql("""SELECT q.* FROM news_post_queue q
+        WHERE q.status='queued' AND q.published_utc >= %s AND q.published_utc <= %s
+        AND NOT EXISTS (SELECT 1 FROM news_post_slots s WHERE s.item_key=q.item_key)
+        AND NOT EXISTS (SELECT 1 FROM news_v2_delivery d WHERE d.item_key=q.item_key AND d.lang='en')
+        ORDER BY q.published_utc DESC,q.item_key LIMIT 1""",(cutoff,now.replace(tzinfo=None)),True)
+    if not rows:
+        return
+    r = rows[0]
+    key = r["item_key"]
+    if not await sql("INSERT IGNORE INTO news_post_slots(slot_key,item_key,status) VALUES(%s,%s,'sending')",(slot,key),affected=True):
+        return
+    # Reserve slot before sending; uncertain deliveries are never retried automatically.
+    if not await sql("INSERT IGNORE INTO news_v2_delivery(item_key,lang,status) VALUES(%s,'en','sending')",(key,),affected=True):
+        return
+    await sql("UPDATE news_post_queue SET status='sending' WHERE item_key=%s",(key,))
+    try:
+        msg = await app.send_message(target,r["body"][:3500]+"\n\n"+r["link"],
+            parse_mode=ParseMode.DISABLED,disable_web_page_preview=False)
+        await sql("UPDATE news_post_slots SET status='published',message_id=%s WHERE slot_key=%s",(msg.id,slot))
+        await sql("UPDATE news_v2_delivery SET status='published',message_id=%s WHERE item_key=%s AND lang='en'",(msg.id,key))
+        await sql("UPDATE news_post_queue SET status='published' WHERE item_key=%s",(key,))
+        log.info("Published scheduled update in IST slot %s",slot)
+    except Exception:
+        log.exception("Scheduled delivery uncertain; slot retained to prevent duplicates")
 
 async def scan(app, sql, target):
     if not enabled():
@@ -80,6 +112,8 @@ async def scan(app, sql, target):
                         if re.search(r"\b(rumou?rs?|speculation|unconfirmed|leaked|box office|review|gossip)\b", title, re.I):
                             continue
                     key = hashlib.sha256(link.encode()).hexdigest()
-                    await deliver(app,sql,session,target,key,kind+"\n\n"+title,link)
+                    await enqueue(sql,key,kind+"\n\n"+title,link,datetime(*stamp[:6]))
             except Exception as exc:
                 log.warning("News feed scan failed: %s",type(exc).__name__)
+
+    await dispatch(app, sql, target)
