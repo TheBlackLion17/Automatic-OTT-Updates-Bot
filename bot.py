@@ -6,8 +6,6 @@ from dotenv import load_dotenv
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ParseMode
 from upload_announcements import register as register_upload_announcements, initialize as initialize_upload_announcements
-from season_indexer import register as register_file_indexer, initialize as initialize_file_indexer, deletion_worker, ENABLED as FILE_INDEX_MODE
-import news_v2
 from official_discovery import discover
 from official_newsroom import discover_jiostar
 from official_article_dates import verify_jiostar_article
@@ -132,7 +130,7 @@ async def scan_official():
             added += 1
             # Automatic publication is restricted to newly discovered structured
             # releases whose official page was independently verified.
-            if not news_v2.enabled() and AUTO_PUBLISH and VERIFY_OFFICIAL_PAGE and ident:
+            if AUTO_PUBLISH and VERIFY_OFFICIAL_PAGE and ident:
                 rows = await sql("SELECT * FROM releases WHERE id=%s AND status='pending'", (ident,), True)
                 if rows and not publication_issues(rows[0]):
                     await sql("UPDATE releases SET status='sending' WHERE id=%s AND status='pending'", (ident,))
@@ -175,7 +173,7 @@ async def scan_newsroom():
             if not ident:
                 continue
             count += 1
-            if release_day and not news_v2.enabled():
+            if release_day:
                 rows = await sql("SELECT * FROM releases WHERE id=%s AND status='pending'", (ident,), True)
                 if rows and not publication_issues(rows[0]):
                     await sql("UPDATE releases SET status='sending' WHERE id=%s AND status='pending'", (ident,))
@@ -207,7 +205,7 @@ async def publish_claimed(r):
 async def recheck_existing():
     return await recheck_pending(
         sql, publish_claimed,
-        not news_v2.enabled() and RECHECK_PENDING and AUTO_PUBLISH and AUTO_PUBLISH_JIOSTAR and VERIFY_OFFICIAL_PAGE
+        RECHECK_PENDING and AUTO_PUBLISH and AUTO_PUBLISH_JIOSTAR and VERIFY_OFFICIAL_PAGE
     )
 
 async def destination_diagnostics():
@@ -258,7 +256,7 @@ async def destination_diagnostics():
 
 async def loop():
     while True:
-        if DATABASE_UPLOAD_MODE or FILE_INDEX_MODE:
+        if DATABASE_UPLOAD_MODE:
             await asyncio.sleep(INTERVAL * 60)
             continue
         try:
@@ -266,7 +264,6 @@ async def loop():
             await scan_official()
             await scan_newsroom()
             await recheck_existing()
-            await news_v2.scan(app, sql, TARGET)
         except Exception:
             log.exception("Scan failed")
         await asyncio.sleep(INTERVAL * 60)
@@ -443,9 +440,7 @@ async def reject(_, m):
     await sql("UPDATE releases SET status='rejected' WHERE id=%s AND status='pending'", (ident,))
     await m.reply_text("Rejected if pending.")
 
-if not FILE_INDEX_MODE:
-    register_upload_announcements(app, sql)
-register_file_indexer(app, sql, ADMINS)
+register_upload_announcements(app, sql)
 
 async def main():
     global pool
@@ -453,23 +448,16 @@ async def main():
         port=int(os.getenv("MYSQL_PORT","3306")),user=os.environ["MYSQL_USER"],
         password=os.environ["MYSQL_PASSWORD"],db=os.getenv("MYSQL_DATABASE","ott_updates"),
         autocommit=True)
-    if DATABASE_UPLOAD_MODE and not FILE_INDEX_MODE:
+    if DATABASE_UPLOAD_MODE:
         await initialize_upload_announcements(sql)
-    if FILE_INDEX_MODE:
-        await initialize_file_indexer(sql)
-    if news_v2.enabled() and not DATABASE_UPLOAD_MODE and not FILE_INDEX_MODE:
-        await news_v2.initialize(sql)
     await app.start()
     log.info("Target diagnostics: %s", await destination_diagnostics())
     task = asyncio.create_task(loop())
-    cleanup_task = asyncio.create_task(deletion_worker(app, sql)) if FILE_INDEX_MODE else None
     try:
         await idle()
     finally:
         task.cancel()
-        if cleanup_task:
-            cleanup_task.cancel()
-        await asyncio.gather(*([task, cleanup_task] if cleanup_task else [task]),return_exceptions=True)
+        await asyncio.gather(task,return_exceptions=True)
         await app.stop()
         pool.close()
         await pool.wait_closed()
