@@ -27,12 +27,18 @@ async def initialize(sql):
 async def translate(session, text, lang):
     if lang == "en":
         return text
-    endpoint = os.getenv("NEWS_LOCAL_TRANSLATION_URL", "http://127.0.0.1:5000/translate")
-    async with session.post(endpoint, json={"q": text, "source": "auto", "target": lang, "format": "text"}, timeout=aiohttp.ClientTimeout(total=120)) as response:
+    # Unofficial public web translation endpoint; no SLA or API key.
+    endpoint = "https://translate.googleapis.com/translate_a/single"
+    params = {"client": "gtx", "sl": "auto", "tl": lang, "dt": "t", "q": text}
+    async with session.get(endpoint, params=params, allow_redirects=False,
+                           timeout=aiohttp.ClientTimeout(total=20)) as response:
         if response.status != 200:
-            raise RuntimeError("Local translation failed: " + str(response.status))
-        data = await response.json()
-    return data["translatedText"]
+            raise RuntimeError("Translation unavailable: " + str(response.status))
+        data = await response.json(content_type=None)
+    translated = "".join(part[0] for part in data[0] if part and isinstance(part[0], str))
+    if not translated.strip():
+        raise ValueError("Empty translation")
+    return translated
 
 async def deliver(app, sql, session, target, key, text, link):
     for lang in LANGS:
